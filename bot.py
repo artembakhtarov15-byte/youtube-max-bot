@@ -60,6 +60,48 @@ WELCOME = (
 
 app = FastAPI(title="youtube-max-bot")
 
+INDEX_HTML = """<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YouTube Gateway для MAX</title>
+<style>body{font-family:system-ui,sans-serif;max-width:640px;margin:40px auto;padding:0 16px;color:#222}h1{font-size:1.5rem}code{background:#f2f2f2;padding:2px 6px;border-radius:4px}ul li{margin:6px 0}</style>
+</head><body>
+<h1>🎬 YouTube Gateway для MAX</h1>
+<p>Бот для мессенджера MAX: ищет видео на YouTube и отправляет их прямо в чат — файлом, без перехода на сайт.</p>
+<h3>Возможности</h3>
+<ul>
+<li><code>/search запрос</code> — поиск видео (кнопка «Смотреть» отправит видео файлом, до 720p, не больше 250 МБ)</li>
+<li><code>/connect</code> — подключить свой YouTube-аккаунт (только чтение)</li>
+<li><code>/subscriptions</code> и <code>/playlists</code> — ваши подписки и плейлисты</li>
+<li><code>/disconnect</code> — отключить аккаунт и удалить сохранённый доступ</li>
+</ul>
+<p>Приватность: <a href="/privacy">политика конфиденциальности</a>.</p>
+</body></html>"""
+
+PRIVACY_HTML = """<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Политика конфиденциальности — YouTube Gateway</title>
+<style>body{font-family:system-ui,sans-serif;max-width:720px;margin:40px auto;padding:0 16px;color:#222}h1,h2{font-size:1.2rem}p,li{line-height:1.5}</style>
+</head><body>
+<h1>Политика конфиденциальности</h1>
+<p>Бот «YouTube Gateway для MAX» ищет видео на YouTube и отправляет их в мессенджер MAX. Дата обновления: 27.12.2026.</p>
+<h2>Какие данные мы храним</h2>
+<ul>
+<li>Ваш идентификатор чата в MAX (chat_id) — чтобы отвечать в диалоге с ботом.</li>
+<li>Если вы подключили аккаунт командой /connect — refresh-токен доступа к YouTube API (только чтение) и название вашего канала.</li>
+<li>Временный кэш скачанных видео на сервере (удаляется автоматически через 45 минут).</li>
+</ul>
+<h2>Какие данные мы НЕ собираем</h2>
+<ul><li>Мы не ведём аналитику, не используем трекеры и не продаём данные.</li><li>Мы не получаем доступ к записи или управлению вашим YouTube-аккаунтом — только чтение.</li></ul>
+<h2>Как данные используются</h2>
+<p>Refresh-токен используется только для выполнения ваших команд: показать подписки и плейлисты. Хостинг приложения — платформа Render.com (США).</p>
+<h2>Как удалить свои данные</h2>
+<p>Отправьте боту команду <code>/disconnect</code> — refresh-токен будет удалён из хранилища. Отозвать доступ можно также в настройках вашего Google-аккаунта (раздел «Безопасность» → «Доступ третьих лиц»). Кэш видео удаляется автоматически через 45 минут.</p>
+<h2>Контакты</h2>
+<p>Вопросы по боту — напишите боту в MAX или владельцу на почту, указанную в настройках приложения Google.</p>
+</body></html>"""
+
 
 # ----------------------------------------------------------------------------
 # Утилиты
@@ -222,7 +264,7 @@ def ydl_options(video_path: str) -> Dict[str, Any]:
         "concurrent_fragment_downloads": 4,
         "restrictfilenames": True,
     }
-    # Только для окружений с перехватом HTTPS (например, моя песочница):
+    # Только для окружений с перехватом HTTPS (например, песочница ассистента):
     # отключаем проверку сертификата — на реальном хостинге это не нужно.
     if os.getenv("YTDLP_NO_CERT") == "1":
         opts["nocheckcertificate"] = True
@@ -295,6 +337,7 @@ def _watch_job(chat_id: str, video_id: str):
 # ----------------------------------------------------------------------------
 def process_update(update: Dict[str, Any]):
     ut = update.get("update_type")
+    log.info("update: %s", ut)
     if ut == "message_created":
         msg = update.get("message") or {}
         body = msg.get("body") or {}
@@ -343,15 +386,19 @@ def process_update(update: Dict[str, Any]):
 # Вебхук и OAuth callback
 # ----------------------------------------------------------------------------
 @app.post(settings.WEBHOOK_PATH)
-def webhook(request: Request):
+async def webhook(request: Request):
     if settings.WEBHOOK_SECRET:
         if request.headers.get("X-Max-Bot-Api-Secret") != settings.WEBHOOK_SECRET:
             return JSONResponse({"error": "bad secret"}, status_code=403)
     try:
-        update = request.get_json(force=True, silent=True) or {}
-        process_update(update)
+        update = await request.json()
+        if not isinstance(update, dict):
+            raise ValueError("update не словарь")
     except Exception:  # noqa: BLE001
-        log.exception("Ошибка обработки update")
+        log.exception("Не удалось разобрать update")
+        return {"ok": True}
+    # MAX ждёт быстрый 2xx: обработку (включая долгие скачивания видео) — в фон.
+    executor.submit(process_update, update)
     return {"ok": True}
 
 
@@ -375,6 +422,16 @@ def oauth_callback(request: Request):
     storage.save_user(chat_id, refresh_token, "", channel)
     api.send_text(chat_id, f"✅ YouTube подключён: **{channel}**\nТеперь доступны /subscriptions и /playlists.")
     return HTMLResponse("<h3>✅ YouTube подключён</h3><p>Вернись в чат с ботом.</p>")
+
+
+@app.get("/")
+def index():
+    return HTMLResponse(INDEX_HTML)
+
+
+@app.get("/privacy")
+def privacy():
+    return HTMLResponse(PRIVACY_HTML)
 
 
 @app.get("/healthz")
