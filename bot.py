@@ -22,8 +22,13 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from config import settings
+from device_oauth import (
+    DeviceOAuthError,
+    channel_title,
+    exchange_device_token,
+    start_device_flow,
+)
 from max_api import MaxApi, MaxApiError
-from oauth import OAuthError, authorization_url, exchange_code
 from storage import Storage
 from youtube_service import YouTubeError, YouTubeService
 
@@ -71,7 +76,7 @@ INDEX_HTML = """<!doctype html>
 <h3>Возможности</h3>
 <ul>
 <li><code>/search запрос</code> — поиск видео (кнопка «Смотреть» отправит видео файлом, до 720p, не больше 250 МБ)</li>
-<li><code>/connect</code> — подключить свой YouTube-аккаунт (только чтение)</li>
+<li><code>/connect</code> — подключить свой YouTube-аккаунт (вход по коду устройства, только чтение)</li>
 <li><code>/subscriptions</code> и <code>/playlists</code> — ваши подписки и плейлисты</li>
 <li><code>/disconnect</code> — отключить аккаунт и удалить сохранённый доступ</li>
 </ul>
@@ -85,11 +90,11 @@ PRIVACY_HTML = """<!doctype html>
 <style>body{font-family:system-ui,sans-serif;max-width:720px;margin:40px auto;padding:0 16px;color:#222}h1,h2{font-size:1.2rem}p,li{line-height:1.5}</style>
 </head><body>
 <h1>Политика конфиденциальности</h1>
-<p>Бот «YouTube Gateway для MAX» ищет видео на YouTube и отправляет их в мессенджер MAX. Дата обновления: 27.12.2026.</p>
+<p>Бот «YouTube Gateway для MAX» ищет видео на YouTube и отправляет их в мессенджер MAX. Дата обновления: 29.12.2026.</p>
 <h2>Какие данные мы храним</h2>
 <ul>
 <li>Ваш идентификатор чата в MAX (chat_id) — чтобы отвечать в диалоге с ботом.</li>
-<li>Если вы подключили аккаунт командой /connect — refresh-токен доступа к YouTube API (только чтение) и название вашего канала.</li>
+<li>Если вы подключили аккаунт командой /connect — refresh-токен доступа к YouTube API и название вашего канала. Подключение происходит методом входа для устройств: вы вводите короткий код на странице google.com/device и лично подтверждаете доступ. Бот использует токен только для чтения — показывает подписки и плейлисты.</li>
 <li>Временный кэш скачанных видео на сервере (удаляется автоматически через 45 минут).</li>
 </ul>
 <h2>Какие данные мы НЕ собираем</h2>
@@ -130,28 +135,55 @@ def cmd_help(chat_id: str, args: str = ""):
 
 
 def cmd_connect(chat_id: str, args: str = ""):
+    """Device flow: бот выдаёт короткий код, пользователь вводит его на google.com/device."""
     try:
-        state = uuid.uuid4().hex
-        storage.save_state(state, chat_id)
-        url = authorization_url(state)
-    except OAuthError as e:
-        api.send_text(chat_id, f"⚠️ OAuth не настроен: {e}")
+        flow = start_device_flow()
+    except DeviceOAuthError as e:
+        api.send_text(chat_id, f"⚠️ Не удалось начать авторизацию: {e}")
         return
-    msg = (
-        "🔗 Подключение YouTube\n\n"
-        "1. Открой ссылку и разреши доступ (только чтение).\n"
-        f"{url}\n\n"
-        "После подтверждения я напишу тебе здесь."
-    )
+    code = flow["user_code"]
+    url = flow["verification_url"]
     api.send_link_keyboard(
         chat_id,
-        "🔗 **Подключить YouTube**\nНажми кнопку, разреши доступ (scope только на чтение).",
-        [{"type": "link", "text": "Подключить YouTube", "url": url}],
+        f"🔗 **Подключить YouTube**\n\n"
+        f"1. Открой страницу входа (кнопка ниже или {url}).\n"
+        f"2. Введи код: **{code}**\n\n"
+        "После подтверждения я напишу тебе здесь.",
+        [{"type": "link", "text": "Открыть google.com/device", "url": f"{url}?user_code={code}"}],
     )
-    api.send_text(
-        chat_id,
-        "Если кнопка не сработала — открой ссылку:\n" + url,
-    )
+    api.send_text(chat_id, f"Код (если не вставился автоматически): **{code}**. Действует 30 минут.")
+    executor.submit(_connect_job, chat_id, flow)
+
+
+def _connect_job(chat_id: str, flow: Dict[str, Any]):
+    try:
+        token = exchange_device_token(flow["device_code"], flow["interval"], flow["expires_in"])
+    except DeviceOAuthError as e:
+        api.send_text(chat_id, f"⚠️ Авторизация не завершена: {e}")
+        return
+    refresh_token = token.get("refresh_token") or (storage.get_user(chat_id) or {}).get("refresh_token") or ""
+    if not refresh_token:
+        api.send_text(chat_id, "⚠️ Google не вернул refresh-токен — попробуй /connect ещё раз.")
+        return
+    api_ok = True
+    try:
+        title = channel_title(token["access_token"])
+    except Exception as e:  # noqa: BLE001
+        api_ok = False
+        log.warning("channels.list не удался: %s", e)
+        title = "YouTube"
+    storage.save_user(chat_id, refresh_token, "", title)
+    if api_ok:
+        api.send_text(
+            chat_id,
+            f"✅ YouTube подключён: **{title}**\nТеперь доступны /subscriptions и /playlists.",
+        )
+    else:
+        api.send_text(
+            chat_id,
+            "⚠️ Вход прошёл, но проверка доступа к YouTube API не удалась. "
+            "Попробуй /subscriptions — если не сработает, я починю.",
+        )
 
 
 def cmd_disconnect(chat_id: str, args: str = ""):
