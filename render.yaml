@@ -2,14 +2,10 @@ services:
   - type: web
     name: youtube-max-bot
     runtime: python
-    plan: starter
+    plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn bot:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /healthz
-    disk:
-      name: youtube-max-bot-data
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
       - key: MAX_BOT_TOKEN
         sync: false
@@ -27,7 +23,3 @@ services:
         sync: false
       - key: ALLOWED_USER_IDS
         sync: false
-      - key: DB_PATH
-        value: /var/data/bot.db
-      - key: TOKEN_ENCRYPTION_KEY
-        generateValue: true

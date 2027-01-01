@@ -1,11 +1,9 @@
 """YouTube Data API v3: поиск по серверному ключу + действия от имени пользователя (OAuth)."""
 import logging
 import os
-import xml.etree.ElementTree as ET
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import httplib2
-import requests
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -83,21 +81,11 @@ class YouTubeService:
         return build("youtube", "v3", credentials=self.user_credentials(refresh_token), http=self._http())
 
     # --- Публичные методы (по серверному ключу) ---
-    def search_page(
-        self, query: str, limit: int = 5, page_token: Optional[str] = None
-    ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
-        params: Dict[str, Any] = {
-            "q": query,
-            "part": "snippet",
-            "type": "video",
-            "maxResults": min(max(limit, 1), 10),
-        }
-        if page_token:
-            params["pageToken"] = page_token
+    def search(self, query: str, limit: int = 5) -> List[Dict[str, Any]]:
         try:
             resp = (
                 self.search_service.search()
-                .list(**params)
+                .list(q=query, part="snippet", type="video", maxResults=min(max(limit, 1), 10))
                 .execute()
             )
         except HttpError as e:
@@ -112,7 +100,7 @@ class YouTubeService:
 
         items = resp.get("items", [])
         if not items:
-            return [], resp.get("nextPageToken")
+            return []
         video_ids = [i["id"]["videoId"] for i in items]
         details = self._video_details(video_ids)
         results: List[Dict[str, Any]] = []
@@ -130,10 +118,6 @@ class YouTubeService:
                     "views": d.get("views", 0),
                 }
             )
-        return results, resp.get("nextPageToken")
-
-    def search(self, query: str, limit: int = 5) -> List[Dict[str, Any]]:
-        results, _ = self.search_page(query, limit)
         return results
 
     def _video_details(self, video_ids: List[str]) -> Dict[str, Dict[str, Any]]:
@@ -156,57 +140,28 @@ class YouTubeService:
             log.warning("videos.list не удался: %s", e.resp.status)
         return out
 
-    def get_video(self, video_id: str) -> Optional[Dict[str, str]]:
-        try:
-            response = (
-                self.search_service.videos()
-                .list(part="snippet", id=video_id)
-                .execute()
-            )
-        except HttpError as e:
-            raise YouTubeError(f"ошибка YouTube API ({e.resp.status})") from e
-
-        items = response.get("items", [])
-        if not items:
-            return None
-        snippet = items[0].get("snippet", {})
-        return {
-            "title": snippet.get("title", "YouTube-видео"),
-            "channel": snippet.get("channelTitle", ""),
-        }
-
     # --- Методы от имени пользователя (OAuth) ---
-    def list_subscriptions(
-        self, refresh_token: str, page_token: Optional[str] = None
-    ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    def list_subscriptions(self, refresh_token: str) -> List[Dict[str, Any]]:
         svc = self.user_service(refresh_token)
-        params: Dict[str, Any] = {"part": "snippet", "mine": True, "maxResults": 20}
-        if page_token:
-            params["pageToken"] = page_token
-        resp = svc.subscriptions().list(**params).execute()
+        resp = (
+            svc.subscriptions()
+            .list(part="snippet", mine=True, maxResults=50)
+            .execute()
+        )
         out = []
         for item in resp.get("items", []):
             sn = item["snippet"]
-            channel_id = sn.get("resourceId", {}).get("channelId", "")
-            if not channel_id:
-                continue
             out.append(
                 {
                     "title": sn.get("title", ""),
-                    "channel_id": channel_id,
-                    "channel_url": f"https://www.youtube.com/channel/{channel_id}",
+                    "channel_url": f"https://www.youtube.com/channel/{sn['resourceId']['channelId']}",
                 }
             )
-        return out, resp.get("nextPageToken")
+        return out
 
-    def list_playlists(
-        self, refresh_token: str, page_token: Optional[str] = None
-    ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    def list_playlists(self, refresh_token: str) -> List[Dict[str, Any]]:
         svc = self.user_service(refresh_token)
-        params: Dict[str, Any] = {"part": "snippet", "mine": True, "maxResults": 20}
-        if page_token:
-            params["pageToken"] = page_token
-        resp = svc.playlists().list(**params).execute()
+        resp = svc.playlists().list(part="snippet", mine=True, maxResults=50).execute()
         out = []
         for item in resp.get("items", []):
             sn = item["snippet"]
@@ -216,31 +171,4 @@ class YouTubeService:
                     "url": f"https://www.youtube.com/playlist?list={item['id']}",
                 }
             )
-        return out, resp.get("nextPageToken")
-
-    def recent_channel_uploads(self, channel_id: str) -> List[Dict[str, str]]:
-        """Return recent public uploads from the channel's official Atom feed."""
-        try:
-            response = requests.get(
-                "https://www.youtube.com/feeds/videos.xml",
-                params={"channel_id": channel_id},
-                timeout=15,
-            )
-            response.raise_for_status()
-            feed = ET.fromstring(response.content)
-        except (requests.RequestException, ET.ParseError) as e:
-            raise YouTubeError(f"не удалось проверить публикации канала: {type(e).__name__}") from e
-
-        atom = "{http://www.w3.org/2005/Atom}"
-        youtube = "{http://www.youtube.com/xml/schemas/2015}"
-        uploads: List[Dict[str, str]] = []
-        for entry in feed.findall(f"{atom}entry"):
-            video_id = entry.findtext(f"{youtube}videoId")
-            if not video_id:
-                continue
-            uploads.append({
-                "video_id": video_id,
-                "title": entry.findtext(f"{atom}title", "Новое видео"),
-                "published_at": entry.findtext(f"{atom}published", ""),
-            })
-        return uploads
+        return out

@@ -38,7 +38,6 @@ class Settings:
     YOUTUBE_API_KEY: str = os.getenv("YOUTUBE_API_KEY", "")
     GOOGLE_OAUTH_CLIENT_ID: str = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "")
     GOOGLE_OAUTH_CLIENT_SECRET: str = os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", "")
-    TOKEN_ENCRYPTION_KEY: str = os.getenv("TOKEN_ENCRYPTION_KEY", "")
     # Обязательно зарегистрировать в Google Cloud Console (Credentials -> Authorized redirect URIs)
     OAUTH_REDIRECT_URI: str = os.getenv("OAUTH_REDIRECT_URI", "")
     OAUTH_SCOPE: str = "https://www.googleapis.com/auth/youtube.readonly"
@@ -54,13 +53,6 @@ class Settings:
     CACHE_DIR: str = os.getenv("CACHE_DIR", "cache")
     WORKERS: int = _int("WORKERS", 2)
     UPLOAD_READY_RETRIES: int = _int("UPLOAD_READY_RETRIES", 4)
-    NOTIFICATION_INTERVAL_MINUTES: int = _int("NOTIFICATION_INTERVAL_MINUTES", 30)
-    NOTIFICATION_MAX_CHANNELS_PER_USER: int = _int("NOTIFICATION_MAX_CHANNELS_PER_USER", 25)
-    RATE_LIMIT_REQUESTS_PER_MINUTE: int = _int("RATE_LIMIT_REQUESTS_PER_MINUTE", 30)
-    RATE_LIMIT_SEARCHES_PER_MINUTE: int = _int("RATE_LIMIT_SEARCHES_PER_MINUTE", 10)
-    RATE_LIMIT_VIDEO_JOBS_PER_10_MINUTES: int = _int(
-        "RATE_LIMIT_VIDEO_JOBS_PER_10_MINUTES", 3
-    )
 
     @property
     def allowed_users(self) -> set[int]:
