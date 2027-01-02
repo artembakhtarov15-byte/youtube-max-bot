@@ -32,12 +32,27 @@ class Settings:
         self.WEBHOOK_SECRET = env.get("WEBHOOK_SECRET", "")
         if self.WEBHOOK_SECRET and not re.fullmatch(r"[A-Za-z0-9_-]{5,256}", self.WEBHOOK_SECRET):
             raise ValueError("WEBHOOK_SECRET must be 5–256 letters, digits, underscores, or hyphens")
+        self.TELEGRAM_BOT_TOKEN = env.get("TELEGRAM_BOT_TOKEN", "")
+        self.TELEGRAM_WEBHOOK_SECRET = env.get("TELEGRAM_WEBHOOK_SECRET", "")
+        if self.TELEGRAM_WEBHOOK_SECRET and not re.fullmatch(
+            r"[A-Za-z0-9_-]{1,256}", self.TELEGRAM_WEBHOOK_SECRET
+        ):
+            raise ValueError(
+                "TELEGRAM_WEBHOOK_SECRET must contain 1–256 letters, digits, underscores, or hyphens"
+            )
         self.PUBLIC_BASE_URL = env.get("PUBLIC_BASE_URL", "").rstrip("/")
         if self.PUBLIC_BASE_URL:
             public_url = urlsplit(self.PUBLIC_BASE_URL)
             if public_url.scheme != "https" or not public_url.hostname:
                 raise ValueError("PUBLIC_BASE_URL must be an HTTPS URL")
         self.WEBHOOK_PATH = "/webhook"
+        self.TELEGRAM_WEBHOOK_PATH = "/telegram/webhook"
+        if self.TELEGRAM_BOT_TOKEN and not (
+            self.TELEGRAM_WEBHOOK_SECRET and self.PUBLIC_BASE_URL
+        ):
+            raise ValueError(
+                "TELEGRAM_BOT_TOKEN requires TELEGRAM_WEBHOOK_SECRET and PUBLIC_BASE_URL for webhook mode"
+            )
         self.MODE = env.get("MODE", "webhook" if self.PUBLIC_BASE_URL else "polling").lower()
         if self.MODE not in {"webhook", "polling"}:
             raise ValueError("MODE must be 'webhook' or 'polling'")
@@ -96,6 +111,14 @@ class Settings:
     @property
     def webhook_url(self) -> str:
         return f"{self.PUBLIC_BASE_URL}{self.WEBHOOK_PATH}" if self.PUBLIC_BASE_URL else ""
+
+    @property
+    def telegram_webhook_url(self) -> str:
+        return (
+            f"{self.PUBLIC_BASE_URL}{self.TELEGRAM_WEBHOOK_PATH}"
+            if self.PUBLIC_BASE_URL
+            else ""
+        )
 
 
 settings = Settings()

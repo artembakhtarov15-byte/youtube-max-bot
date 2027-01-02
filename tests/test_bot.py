@@ -19,6 +19,41 @@ def test_access_is_closed_unless_user_is_allowed_or_public(monkeypatch):
     assert bot.is_allowed(456) is True
 
 
+def test_telegram_user_ids_use_same_allowlist_without_sharing_storage_key(monkeypatch):
+    monkeypatch.setattr(bot.settings, "_allowed_users", {123})
+    monkeypatch.setattr(bot.settings, "ALLOW_ALL_USERS", False)
+
+    assert bot.is_allowed("telegram:123") is True
+    assert bot._user_id("telegram:123") == "telegram:123"
+    assert bot._user_id("telegram:not-a-number") == ""
+    bot.storage.set_user_setting("123", "test_platform_isolation", "max")
+    bot.storage.set_user_setting("telegram:123", "test_platform_isolation", "telegram")
+    assert bot.storage.get_user_setting("123", "test_platform_isolation") == "max"
+    assert bot.storage.get_user_setting("telegram:123", "test_platform_isolation") == "telegram"
+    bot.storage.set_user_setting("123", "test_platform_isolation", "")
+    bot.storage.set_user_setting("telegram:123", "test_platform_isolation", "")
+
+
+def test_telegram_message_reuses_shared_command_and_menu_handler(monkeypatch):
+    monkeypatch.setattr(bot, "is_allowed", lambda user_id: user_id == "telegram:123")
+    monkeypatch.setattr(bot, "user_limiter", bot.RequestLimiter(20))
+    send_keyboard = Mock()
+    monkeypatch.setattr(bot.api, "send_keyboard", send_keyboard)
+
+    update = bot.normalize_telegram_update({
+        "update_id": 26,
+        "message": {
+            "from": {"id": 123},
+            "chat": {"id": 123, "type": "private"},
+            "text": "/start",
+        },
+    })
+    bot.process_update(update)
+
+    send_keyboard.assert_called_once()
+    assert send_keyboard.call_args.args[0] == "telegram:123"
+
+
 def test_home_keyboard_contains_all_main_actions(monkeypatch):
     send_keyboard = Mock()
     monkeypatch.setattr(bot.api, "send_keyboard", send_keyboard)
@@ -138,6 +173,56 @@ def test_webhook_queues_valid_event_without_real_max_calls(monkeypatch):
 
     asyncio.run(run())
     assert queued == [{"update_type": "message_created"}]
+
+
+def test_telegram_webhook_checks_its_secret_and_queues_normalized_update(monkeypatch):
+    queued = []
+    monkeypatch.setattr(bot.settings, "TELEGRAM_BOT_TOKEN", "test-token")
+    monkeypatch.setattr(bot.settings, "TELEGRAM_WEBHOOK_SECRET", "test-webhook-secret")
+    monkeypatch.setattr(bot.settings, "WEBHOOK_MAX_BYTES", 65536)
+    monkeypatch.setattr(bot.telegram_webhook_limiter, "allow", lambda key: True)
+    monkeypatch.setattr(
+        bot, "_submit_background", lambda function, update: queued.append(update) or True
+    )
+
+    async def run():
+        transport = httpx.ASGITransport(app=bot.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            unauthorized = await client.post("/telegram/webhook", json={})
+            assert unauthorized.status_code == 403
+
+            response = await client.post(
+                "/telegram/webhook",
+                json={
+                    "update_id": 25,
+                    "message": {
+                        "from": {"id": 123},
+                        "chat": {"id": 123, "type": "private"},
+                        "text": "найди видео про Python",
+                    },
+                },
+                headers={"X-Telegram-Bot-Api-Secret-Token": "test-webhook-secret"},
+            )
+            assert response.status_code == 200
+
+    asyncio.run(run())
+    assert queued[0]["event_id"] == "telegram:25"
+    assert queued[0]["message"]["recipient"]["chat_id"] == "telegram:123"
+
+
+def test_telegram_webhook_registration_uses_public_url_and_secret(monkeypatch):
+    set_webhook = Mock()
+    monkeypatch.setattr(bot.settings, "TELEGRAM_BOT_TOKEN", "test-token")
+    monkeypatch.setattr(bot.settings, "TELEGRAM_WEBHOOK_SECRET", "test-secret")
+    monkeypatch.setattr(bot.settings, "PUBLIC_BASE_URL", "https://bot.example.org")
+    monkeypatch.setattr(bot.telegram_api, "set_webhook", set_webhook)
+
+    bot.setup_telegram_webhook()
+
+    set_webhook.assert_called_once_with(
+        "https://bot.example.org/telegram/webhook",
+        "test-secret",
+    )
 
 
 def test_oauth_callback_consumes_state_and_saves_token(monkeypatch):

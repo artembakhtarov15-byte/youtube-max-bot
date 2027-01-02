@@ -32,3 +32,20 @@ def test_external_api_and_webhook_urls_require_tls():
         Settings({"MAX_API_BASE": "http://api.example.org"})
     with pytest.raises(ValueError, match="PUBLIC_BASE_URL"):
         Settings({"PUBLIC_BASE_URL": "http://example.org"})
+
+
+def test_telegram_webhook_requires_token_secret_and_public_https_url():
+    with pytest.raises(ValueError, match="TELEGRAM_WEBHOOK_SECRET and PUBLIC_BASE_URL"):
+        Settings({"TELEGRAM_BOT_TOKEN": "bot-token"})
+
+    config = Settings({
+        "TELEGRAM_BOT_TOKEN": "bot-token",
+        "TELEGRAM_WEBHOOK_SECRET": "webhook_secret-123456",
+        "PUBLIC_BASE_URL": "https://bot.example.org",
+    })
+    assert config.telegram_webhook_url == "https://bot.example.org/telegram/webhook"
+
+
+def test_telegram_webhook_secret_rejects_unsupported_characters():
+    with pytest.raises(ValueError, match="TELEGRAM_WEBHOOK_SECRET"):
+        Settings({"TELEGRAM_WEBHOOK_SECRET": "not a valid secret"})
