@@ -1,6 +1,6 @@
 # YouTube MAX Bot с Gemini
 
-Русскоязычный бот для MAX: поиск видео и каналов через YouTube Data API v3, данные о роликах, подписки и плейлисты через OAuth, необязательный AI-помощник на Google Gemini.
+Русскоязычный бот для MAX и Telegram: поиск видео и каналов через YouTube Data API v3, данные о роликах, подписки и плейлисты через OAuth, необязательный AI-помощник на Google Gemini. Оба мессенджера используют общие обработчики, но отдельные токены, webhook и пространства идентификаторов пользователей.
 
 Бот отправляет **ссылки на YouTube**, а не скачивает видео. Gemini получает только сообщение пользователя, ограниченную историю диалога (если она включена) и явно переданные публичные поля YouTube API. Бот не передаёт Gemini OAuth-токены или API-ключи и не предоставляет модели доступ к HTTP, shell или SQL.
 
@@ -31,6 +31,15 @@ uvicorn bot:app --reload
 
 Интерфейс использует callback-кнопки MAX и проверяет права пользователя также при callback. `/healthz` не содержит секретов и показывает готовность сервиса.
 
+### Telegram
+
+1. Создайте Telegram-бота через официальный `@BotFather` и задайте выданный токен в `TELEGRAM_BOT_TOKEN`.
+2. Укажите `PUBLIC_BASE_URL` с публичным HTTPS-адресом Render и отдельный случайный `TELEGRAM_WEBHOOK_SECRET` (только буквы, цифры, `_` и `-`).
+3. Приложение при запуске зарегистрирует Telegram webhook `POST /telegram/webhook` и будет проверять заголовок `X-Telegram-Bot-Api-Secret-Token`.
+4. Добавьте числовые Telegram user ID в `ALLOWED_USER_IDS`. Для доступа к MAX добавьте туда и MAX user ID. При пустом списке доступ закрыт обоим ботам; `ALLOW_ALL_USERS=true` открывает оба интерфейса.
+
+Telegram использует те же команды, поиск, Gemini, меню, историю и OAuth-функции. Внутренние записи Telegram-пользователей имеют префикс платформы, чтобы их настройки и история не пересекались с MAX при совпадении числовых ID. Для локального тестирования Telegram webhook нужен публичный HTTPS URL; без `TELEGRAM_BOT_TOKEN` Telegram-интеграция выключена.
+
 ### YouTube Data API v3 и поиск
 
 1. Создайте проект в Google Cloud Console и включите YouTube Data API v3.
@@ -60,11 +69,13 @@ Device Flow с credentials стороннего клиента не исполь
 | --- | --- | --- |
 | `MAX_BOT_TOKEN` | Да для работы с MAX | Токен MAX Bot API |
 | `WEBHOOK_SECRET` | Да в режиме webhook | Секрет проверки входящих webhook |
+| `TELEGRAM_BOT_TOKEN` | Нет | Токен Telegram-бота от `@BotFather`; включает Telegram webhook |
+| `TELEGRAM_WEBHOOK_SECRET` | Да, если задан Telegram token | Отдельный секрет заголовка Telegram webhook; буквы, цифры, `_` и `-` |
 | `PUBLIC_BASE_URL` | Да для Render webhook и OAuth | Публичный HTTPS URL без завершающего `/` |
 | `MODE` | Нет | `webhook`, если задан `PUBLIC_BASE_URL`, иначе `polling` |
 | `MAX_API_BASE` | Нет | `https://platform-api2.max.ru` |
-| `ALLOWED_USER_IDS` | Рекомендуется; пусто = запрет всем | Разрешённые MAX user ID через запятую |
-| `ALLOW_ALL_USERS` | Нет, `false` | Явное разрешение любому пользователю; включайте только осознанно |
+| `ALLOWED_USER_IDS` | Рекомендуется; пусто = запрет всем | Разрешённые MAX и/или Telegram user ID через запятую |
+| `ALLOW_ALL_USERS` | Нет, `false` | Явное разрешение любому пользователю обоих ботов; включайте только осознанно |
 | `YOUTUBE_API_KEY` | Нет, но нужен для публичного поиска | Ключ YouTube Data API v3 |
 | `GOOGLE_OAUTH_CLIENT_ID` | Нет; нужен для `/connect` | Client ID OAuth-клиента вашего проекта |
 | `GOOGLE_OAUTH_CLIENT_SECRET` | Нет; нужен для `/connect` | Client secret OAuth-клиента вашего проекта |
@@ -90,7 +101,7 @@ Device Flow с credentials стороннего клиента не исполь
 ## Деплой в Render
 
 1. Подключите репозиторий и используйте `render.yaml` (build: `pip install -r requirements.txt`, start: `uvicorn bot:app --host 0.0.0.0 --port $PORT`).
-2. В Render Dashboard задайте secret values: `MAX_BOT_TOKEN`, `WEBHOOK_SECRET`, `PUBLIC_BASE_URL`, `ALLOWED_USER_IDS`, а при необходимости `YOUTUBE_API_KEY`, `GEMINI_API_KEY`, OAuth credentials и `TOKEN_ENCRYPTION_KEY`.
+2. В Render Dashboard задайте secret values: `MAX_BOT_TOKEN`, `WEBHOOK_SECRET`, `PUBLIC_BASE_URL`, `ALLOWED_USER_IDS`, а для Telegram также `TELEGRAM_BOT_TOKEN` и `TELEGRAM_WEBHOOK_SECRET`. При необходимости добавьте `YOUTUBE_API_KEY`, `GEMINI_API_KEY`, OAuth credentials и `TOKEN_ENCRYPTION_KEY`.
 3. В Google OAuth Console зарегистрируйте тот же callback URI.
 4. Дождитесь успешного deploy и проверьте `https://<имя-сервиса>.onrender.com/healthz`. В режиме webhook сервис будет `degraded` (HTTP 503), если не заданы `MAX_BOT_TOKEN`, `WEBHOOK_SECRET` или `PUBLIC_BASE_URL`.
 
@@ -104,7 +115,8 @@ ruff check .
 python -m compileall -q .
 ```
 
-- `401/403` webhook: проверьте точное совпадение секрета `WEBHOOK_SECRET` с MAX.
+- `403` webhook: для MAX проверьте `WEBHOOK_SECRET`; для Telegram — `TELEGRAM_WEBHOOK_SECRET` и заголовок, который выставляет Telegram.
+- Telegram webhook не регистрируется: проверьте `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET` и публичный HTTPS `PUBLIC_BASE_URL`.
 - Нет доступа: проверьте MAX user ID и `ALLOWED_USER_IDS`; пустое значение никого не допускает.
 - Не ищутся ролики: настройте `YOUTUBE_API_KEY`, проверьте включённый API и квоту.
 - Подписки/плейлисты недоступны: настройте OAuth client, redirect URI и consent screen; пользователь должен выполнить `/connect`.

@@ -34,6 +34,13 @@ from gemini_service import GeminiService, redact_secrets
 from max_api import MaxApi, MaxApiError
 from oauth import OAuthError, exchange_code
 from storage import Storage, StorageError
+from telegram_api import (
+    TELEGRAM_CHAT_PREFIX,
+    PlatformApi,
+    TelegramApi,
+    TelegramApiError,
+    normalize_telegram_update,
+)
 from youtube_service import VIDEO_ID_RE, YouTubeError, YouTubeService, human_count
 
 
@@ -60,7 +67,9 @@ storage = Storage(
     token_encryption_key=settings.TOKEN_ENCRYPTION_KEY,
     context_history_limit=settings.CONTEXT_HISTORY_LIMIT,
 )
-api = MaxApi(settings.MAX_BOT_TOKEN, settings.MAX_API_BASE)
+max_api = MaxApi(settings.MAX_BOT_TOKEN, settings.MAX_API_BASE)
+telegram_api = TelegramApi(settings.TELEGRAM_BOT_TOKEN)
+api = PlatformApi(max_api, telegram_api)
 yt = YouTubeService(settings.YOUTUBE_API_KEY)
 CACHE_DIR = Path(settings.CACHE_DIR)
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -144,20 +153,21 @@ class UpdateDeduplicator:
 
 user_limiter = RequestLimiter(settings.RATE_LIMIT_PER_MINUTE)
 webhook_limiter = RequestLimiter(300)
+telegram_webhook_limiter = RequestLimiter(300)
 deduplicator = UpdateDeduplicator()
 rate_warning_lock = threading.Lock()
 rate_warning_last: dict[str, float] = {}
 
 WELCOME = (
-    "🎬 **YouTube-помощник для MAX**\n\n"
+    "🎬 **YouTube-помощник**\n\n"
     "Ищи видео и каналы, получай проверенные данные YouTube и задавай вопросы AI-помощнику. "
     "Для сведений о содержании ролика доступны только его название и описание из YouTube API."
 )
 
 INDEX_HTML = """<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>YouTube-помощник для MAX</title></head>
-<body><h1>YouTube-помощник для MAX</h1>
+<title>YouTube-помощник для MAX и Telegram</title></head>
+<body><h1>YouTube-помощник для MAX и Telegram</h1>
 <p>Поиск видео и каналов YouTube, сведения о роликах и опциональный AI-помощник Gemini.</p>
 <p>Видео доступны по оригинальной ссылке YouTube; бот не скачивает ролики.</p>
 <p><a href="/privacy">Политика конфиденциальности</a></p></body></html>"""
@@ -166,7 +176,7 @@ PRIVACY_HTML = """<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Политика конфиденциальности</title></head><body>
 <h1>Политика конфиденциальности</h1>
-<p>Бот хранит MAX user ID, историю запросов и, по настройке, последние сообщения диалога.
+<p>Бот хранит ID пользователей MAX и Telegram, историю запросов и, по настройке, последние сообщения диалога.
 Подключение YouTube необязательно. Refresh-токен сохраняется для показа подписок и плейлистов;
 при заданном TOKEN_ENCRYPTION_KEY он шифруется в SQLite.</p>
 <p>При отключённом контексте сообщения не сохраняются и не передаются Gemini как история.
@@ -181,6 +191,8 @@ app = FastAPI(title="YouTube MAX Bot", lifespan=None)
 
 
 def is_allowed(user_id: Any) -> bool:
+    if isinstance(user_id, str) and user_id.startswith(TELEGRAM_CHAT_PREFIX):
+        user_id = user_id[len(TELEGRAM_CHAT_PREFIX):]
     try:
         normalized = int(user_id)
     except (TypeError, ValueError):
@@ -212,8 +224,12 @@ def _background_task_done(future: Future[Any]) -> None:
 
 
 def _user_id(value: Any) -> str:
+    is_telegram = isinstance(value, str) and value.startswith(TELEGRAM_CHAT_PREFIX)
+    if is_telegram:
+        value = value[len(TELEGRAM_CHAT_PREFIX):]
     try:
-        return str(int(value))
+        normalized = str(int(value))
+        return f"{TELEGRAM_CHAT_PREFIX}{normalized}" if is_telegram else normalized
     except (TypeError, ValueError):
         return ""
 
@@ -809,6 +825,12 @@ def _handle_callback(update: dict[str, Any]) -> None:
     recipient = message.get("recipient") or {}
     chat_id = str(recipient.get("chat_id") or callback.get("chat_id") or "")
     user_id = _user_id(_callback_user(callback, message))
+    callback_id = str(callback.get("callback_id") or "")
+    if callback_id:
+        try:
+            api.answer_callback_query(chat_id, callback_id)
+        except TelegramApiError as exc:
+            log.warning("Could not acknowledge Telegram callback (%s)", exc.code)
     if not chat_id or not is_allowed(user_id):
         return
     if not user_limiter.allow(user_id):
@@ -989,6 +1011,42 @@ async def webhook(request: Request):
     return {"ok": True}
 
 
+@app.post(settings.TELEGRAM_WEBHOOK_PATH)
+async def telegram_webhook(request: Request):
+    if not settings.TELEGRAM_BOT_TOKEN or not settings.TELEGRAM_WEBHOOK_SECRET:
+        return JSONResponse({"error": "Telegram webhook is not configured"}, status_code=503)
+    received = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if not hmac.compare_digest(received, settings.TELEGRAM_WEBHOOK_SECRET):
+        return JSONResponse({"error": "unauthorized"}, status_code=403)
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > settings.WEBHOOK_MAX_BYTES:
+                return JSONResponse({"error": "payload too large"}, status_code=413)
+        except ValueError:
+            return JSONResponse({"error": "invalid content length"}, status_code=400)
+    client_host = request.client.host if request.client else "unknown"
+    if not telegram_webhook_limiter.allow(client_host):
+        return JSONResponse({"error": "rate limited"}, status_code=429)
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > settings.WEBHOOK_MAX_BYTES:
+            return JSONResponse({"error": "payload too large"}, status_code=413)
+    try:
+        raw_update = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JSONResponse({"error": "invalid JSON"}, status_code=400)
+    if not isinstance(raw_update, dict):
+        return JSONResponse({"error": "invalid event"}, status_code=400)
+    update = normalize_telegram_update(raw_update)
+    if update is None:
+        return {"ok": True}
+    if not _submit_background(_process_update_safely, update):
+        return JSONResponse({"error": "server busy"}, status_code=503)
+    return {"ok": True}
+
+
 @app.get("/oauth/callback")
 def oauth_callback(request: Request):
     code = request.query_params.get("code", "")
@@ -1048,10 +1106,18 @@ def healthz():
             if settings.MODE == "webhook"
             else True
         ),
+        "telegram": (
+            bool(
+                settings.TELEGRAM_WEBHOOK_SECRET
+                and settings.telegram_webhook_url
+            )
+            if settings.TELEGRAM_BOT_TOKEN
+            else True
+        ),
         "youtube_api": bool(settings.YOUTUBE_API_KEY),
         "gemini": bool(gemini),
     }
-    ready = checks["max_bot_token"] and checks["webhook"]
+    ready = checks["max_bot_token"] and checks["webhook"] and checks["telegram"]
     return JSONResponse(
         {"status": "ok" if ready else "degraded", "mode": settings.MODE, "checks": checks},
         status_code=200 if ready else 503,
@@ -1093,6 +1159,19 @@ def setup_webhook() -> None:
         log.error("Could not register MAX webhook (%s)", exc.code)
 
 
+def setup_telegram_webhook() -> None:
+    if not settings.TELEGRAM_BOT_TOKEN:
+        return
+    try:
+        telegram_api.set_webhook(
+            settings.telegram_webhook_url,
+            settings.TELEGRAM_WEBHOOK_SECRET,
+        )
+        log.info("Telegram webhook registered")
+    except TelegramApiError as exc:
+        log.error("Could not register Telegram webhook (%s)", exc.code)
+
+
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     global polling_thread
@@ -1105,6 +1184,8 @@ async def lifespan(application: FastAPI):
     else:
         polling_thread = threading.Thread(target=polling_loop, name="max-polling", daemon=True)
         polling_thread.start()
+    if settings.TELEGRAM_BOT_TOKEN:
+        await asyncio.to_thread(setup_telegram_webhook)
     try:
         yield
     finally:
