@@ -14,7 +14,7 @@ import logging
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict
+from typing import Any
 
 log = logging.getLogger("device_oauth")
 
@@ -40,7 +40,7 @@ class DeviceOAuthError(Exception):
     pass
 
 
-def _post_json(url: str, payload: Dict[str, Any], timeout: int = 30) -> tuple:
+def _post_json(url: str, payload: dict[str, Any], timeout: int = 30) -> tuple:
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -57,11 +57,11 @@ def _post_json(url: str, payload: Dict[str, Any], timeout: int = 30) -> tuple:
             return e.code, json.loads(raw)
         except ValueError:
             return e.code, {"error": f"http_{e.code}", "raw": raw[:200]}
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         raise DeviceOAuthError(f"Сеть недоступна: {type(e).__name__}: {e}") from e
 
 
-def start_device_flow() -> Dict[str, Any]:
+def start_device_flow() -> dict[str, Any]:
     """Шаг 1: просим у Google код устройства.
 
     Возвращает {device_code, user_code, verification_url, interval, expires_in}.
@@ -88,7 +88,7 @@ def exchange_device_token(
     interval: int = 5,
     expires_in: int = 1800,
     max_wait: int = 900,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Шаг 2: блокирующий опрос токена, пока пользователь не подтвердит вход.
 
     Обрабатывает authorization_pending / slow_down / expired_token / access_denied.
@@ -122,7 +122,7 @@ def exchange_device_token(
     raise DeviceOAuthError("Ожидание подтверждения прервано по таймауту")
 
 
-def refresh_access_token(refresh_token: str) -> Dict[str, Any]:
+def refresh_access_token(refresh_token: str) -> dict[str, Any]:
     """Обновляет access_token по refresh-токену."""
     status, resp = _post_json(
         TOKEN_ENDPOINT,

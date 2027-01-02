@@ -1,7 +1,7 @@
 """OAuth 2.0 для Google (YouTube): генерация ссылки авторизации и обмен кода на refresh_token."""
 import logging
-from typing import Tuple
 
+import httplib2
 from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
 
@@ -10,7 +10,7 @@ from config import settings
 log = logging.getLogger("oauth")
 
 # Google требует явно перечислить redirect_uri в Cloud Console.
-AUTH_URI = "https://accounts.google.com/o/oauth2/auth"
+AUTH_URI = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URI = "https://oauth2.googleapis.com/token"
 
 
@@ -34,7 +34,9 @@ def build_flow() -> Flow:
         }
     }
     return Flow.from_client_config(
-        client_config, scopes=[settings.OAUTH_SCOPE], redirect_uri=settings.OAUTH_REDIRECT_URI
+        client_config,
+        scopes=[settings.OAUTH_SCOPE],
+        redirect_uri=settings.OAUTH_REDIRECT_URI,
     )
 
 
@@ -49,16 +51,29 @@ def authorization_url(state: str) -> str:
     return url
 
 
-def exchange_code(code: str) -> Tuple[str, str]:
+def exchange_code(code: str) -> tuple[str, str]:
     """Обменивает код на refresh_token и возвращает (refresh_token, название канала)."""
     flow = build_flow()
-    flow.fetch_token(code=code)
+    try:
+        flow.fetch_token(code=code, timeout=15)
+    except Exception as exc:
+        log.warning("OAuth code exchange failed: %s", type(exc).__name__)
+        raise OAuthError("Google не принял код авторизации. Попробуйте подключить аккаунт заново.") from exc
     creds = flow.credentials
     if not creds.refresh_token:
         raise OAuthError("Google не вернул refresh_token — попробуйте /connect заново")
-    # Узнаём канал пользователя, чтобы подтвердить, что токен рабочий.
-    svc = build("youtube", "v3", credentials=creds)
-    resp = svc.channels().list(part="snippet", mine=True).execute()
-    items = resp.get("items", [])
-    title = items[0]["snippet"].get("title", "YouTube") if items else "YouTube"
+    try:
+        svc = build(
+            "youtube",
+            "v3",
+            credentials=creds,
+            http=httplib2.Http(timeout=15),
+            cache_discovery=False,
+        )
+        resp = svc.channels().list(part="snippet", mine=True).execute(num_retries=1)
+        items = resp.get("items", [])
+        title = items[0].get("snippet", {}).get("title", "YouTube") if items else "YouTube"
+    except Exception as exc:
+        log.warning("OAuth channel lookup failed: %s", type(exc).__name__)
+        raise OAuthError("Доступ получен, но проверить YouTube-канал не удалось.") from exc
     return creds.refresh_token, title

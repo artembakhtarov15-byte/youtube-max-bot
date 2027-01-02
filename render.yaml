@@ -9,17 +9,27 @@ services:
     envVars:
       - key: MAX_BOT_TOKEN
         sync: false
+      - key: WEBHOOK_SECRET
+        sync: false
+      - key: PUBLIC_BASE_URL
+        sync: false
       - key: YOUTUBE_API_KEY
         sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-flash-latest
       - key: GOOGLE_OAUTH_CLIENT_ID
         sync: false
       - key: GOOGLE_OAUTH_CLIENT_SECRET
         sync: false
-      - key: WEBHOOK_SECRET
-        sync: false
       - key: OAUTH_REDIRECT_URI
-        sync: false
-      - key: PUBLIC_BASE_URL
         sync: false
       - key: ALLOWED_USER_IDS
         sync: false
+      - key: ALLOW_ALL_USERS
+        value: "false"
+      - key: TOKEN_ENCRYPTION_KEY
+        sync: false
+      - key: DB_PATH
+        value: data/bot.db
