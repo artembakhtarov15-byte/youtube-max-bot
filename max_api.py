@@ -9,6 +9,12 @@ import requests
 
 log = logging.getLogger("max_api")
 
+_SYSTEM_CA_CANDIDATES = (
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+)
+SYSTEM_CA_BUNDLE = next((p for p in _SYSTEM_CA_CANDIDATES if os.path.isfile(p)), None)
+
 
 class MaxApiError(Exception):
     def __init__(self, code: str, message: str, status: int):
@@ -36,6 +42,44 @@ class MaxApi:
         if token:
             self.session.headers["Authorization"] = token
 
+    def _send_with_tls_fallback(
+        self,
+        method: str,
+        url: str,
+        params: dict[str, Any] | None,
+        json_body: dict[str, Any] | None,
+        timeout: float,
+        extra: dict[str, Any],
+    ) -> requests.Response:
+        # certifi не всегда знает корневой сертификат MAX API. При ошибке проверки
+        # повторяем запрос с ПОЛНЫМ системным хранилищем сертификатов.
+        # Проверка TLS никогда не отключается полностью.
+        try:
+            return self.session.request(
+                method,
+                url,
+                params=params,
+                json=json_body,
+                timeout=timeout,
+                **extra,
+            )
+        except requests.exceptions.SSLError as first_exc:
+            if not SYSTEM_CA_BUNDLE:
+                raise
+            log.warning("TLS check failed with default bundle, retrying with system CA store")
+            try:
+                return self.session.request(
+                    method,
+                    url,
+                    params=params,
+                    json=json_body,
+                    timeout=timeout,
+                    verify=SYSTEM_CA_BUNDLE,
+                    **extra,
+                )
+            except requests.exceptions.SSLError as second_exc:
+                raise second_exc from first_exc
+
     def _request(
         self,
         method: str,
@@ -46,17 +90,11 @@ class MaxApi:
     ) -> dict[str, Any]:
         if not self.token:
             raise MaxApiError("configuration.error", "MAX_BOT_TOKEN не настроен", 503)
+        timeout = kwargs.pop("timeout", 20)
         try:
-            resp = self.session.request(
-                method,
-                f"{self.base}{path}",
-                params=params,
-                json=json_body,
-                timeout=kwargs.pop("timeout", 20),
-                **kwargs,
-            )
+            resp = self._send_with_tls_fallback(method, f"{self.base}{path}", params, json_body, timeout, kwargs)
         except requests.exceptions.SSLError as exc:
-            log.error("MAX API TLS verification failed")
+            log.error("MAX API TLS verification failed: %s", exc)
             raise MaxApiError("tls.error", "Не удалось проверить TLS-сертификат MAX API", 0) from exc
         except requests.RequestException as exc:
             log.warning("MAX API request failed: %s", type(exc).__name__)
