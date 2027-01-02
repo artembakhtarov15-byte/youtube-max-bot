@@ -68,3 +68,17 @@ def test_messages_to_one_chat_are_spaced_at_max_limit(monkeypatch):
     client.send_text("chat", "second")
 
     sleep.assert_called_once_with(pytest.approx(0.4))
+
+
+def test_tls_fallback_uses_enriched_ca_store():
+    """При неизвестном issuer certifi бот повторяет запрос с усиленным бандлом."""
+    if not max_api.BUNDLED_CA:
+        pytest.skip("усиленный бандл не собран")
+    client = MaxApi("secret")
+    response = Mock(status_code=200)
+    response.json.return_value = {"ok": True}
+    client.session.request = Mock(side_effect=[requests.exceptions.SSLError("no issuer"), response])
+
+    assert client.get_me() == {"ok": True}
+    assert client.session.request.call_count == 2
+    assert client.session.request.call_args_list[1].kwargs.get("verify")

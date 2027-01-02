@@ -14,6 +14,32 @@ _SYSTEM_CA_CANDIDATES = (
     "/etc/pki/tls/certs/ca-bundle.crt",
 )
 SYSTEM_CA_BUNDLE = next((p for p in _SYSTEM_CA_CANDIDATES if os.path.isfile(p)), None)
+_RUSSIAN_CA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ca", "russian_ca.pem")
+
+
+def _combined_ca_bundle() -> str | None:
+    """certifi не знает корни Минцифры; склеиваем certifi с ними в один файл."""
+    try:
+        import tempfile
+
+        import certifi
+
+        if not os.path.isfile(_RUSSIAN_CA_PATH):
+            return None
+        out_dir = os.path.join(tempfile.gettempdir(), "max-bot-ca")
+        os.makedirs(out_dir, exist_ok=True)
+        out_path = os.path.join(out_dir, "combined-ca.pem")
+        with open(out_path, "w") as dst:
+            with open(certifi.where()) as src_f:
+                dst.write(src_f.read())
+            with open(_RUSSIAN_CA_PATH) as extra_f:
+                dst.write(extra_f.read())
+        return out_path
+    except Exception:  # noqa: BLE001
+        return None
+
+
+BUNDLED_CA = _combined_ca_bundle()
 
 
 class MaxApiError(Exception):
@@ -42,43 +68,64 @@ class MaxApi:
         if token:
             self.session.headers["Authorization"] = token
 
+    FALLBACK_BASE = "https://botapi.max.ru"
+
     def _send_with_tls_fallback(
         self,
         method: str,
-        url: str,
+        path: str,
         params: dict[str, Any] | None,
         json_body: dict[str, Any] | None,
         timeout: float,
         extra: dict[str, Any],
     ) -> requests.Response:
-        # certifi не всегда знает корневой сертификат MAX API. При ошибке проверки
-        # повторяем запрос с ПОЛНЫМ системным хранилищем сертификатов.
-        # Проверка TLS никогда не отключается полностью.
+        # Сертификаты *.max.ru выпущены корнем Минцифры («Russian Trusted Root CA»),
+        # которого нет в certifi. Порядок восстановления без отключения проверки TLS:
+        # 1) усиленный бандл из репозитория (certifi + корни Минцифры),
+        # 2) системный CA-бандл, 3) резервный домен botapi.max.ru.
+        last_exc: requests.exceptions.SSLError | None = None
         try:
             return self.session.request(
                 method,
-                url,
+                f"{self.base}{path}",
                 params=params,
                 json=json_body,
                 timeout=timeout,
                 **extra,
             )
         except requests.exceptions.SSLError as first_exc:
-            if not SYSTEM_CA_BUNDLE:
-                raise
-            log.warning("TLS check failed with default bundle, retrying with system CA store")
+            last_exc = first_exc
+        for verify in (BUNDLED_CA, SYSTEM_CA_BUNDLE):
+            if not verify:
+                continue
+            log.warning("TLS check failed with default bundle, retrying with CA store %s", verify)
             try:
                 return self.session.request(
                     method,
-                    url,
+                    f"{self.base}{path}",
                     params=params,
                     json=json_body,
                     timeout=timeout,
-                    verify=SYSTEM_CA_BUNDLE,
+                    verify=verify,
                     **extra,
                 )
-            except requests.exceptions.SSLError as second_exc:
-                raise second_exc from first_exc
+            except requests.exceptions.SSLError as exc:
+                last_exc = exc
+        if self.base != self.FALLBACK_BASE:
+            log.warning(
+                "TLS-ошибка на %s — переключаюсь на резервный домен %s",
+                self.base, self.FALLBACK_BASE,
+            )
+            self.base = self.FALLBACK_BASE
+            return self.session.request(
+                method,
+                f"{self.base}{path}",
+                params=params,
+                json=json_body,
+                timeout=timeout,
+                **extra,
+            )
+        raise last_exc if last_exc else requests.exceptions.SSLError("TLS verification failed")
 
     def _request(
         self,
@@ -92,7 +139,7 @@ class MaxApi:
             raise MaxApiError("configuration.error", "MAX_BOT_TOKEN не настроен", 503)
         timeout = kwargs.pop("timeout", 20)
         try:
-            resp = self._send_with_tls_fallback(method, f"{self.base}{path}", params, json_body, timeout, kwargs)
+            resp = self._send_with_tls_fallback(method, path, params, json_body, timeout, kwargs)
         except requests.exceptions.SSLError as exc:
             log.error("MAX API TLS verification failed: %s", exc)
             raise MaxApiError("tls.error", "Не удалось проверить TLS-сертификат MAX API", 0) from exc
@@ -207,9 +254,24 @@ class MaxApi:
             raise MaxApiError("uploads.failed", f"Нет url/token в ответе: {meta}", 0)
         filename = os.path.basename(file_path)
         with open(file_path, "rb") as fh:
-            resp = self.session.post(
-                upload_url, files={"data": (filename, fh, "video/mp4")}, timeout=1200
-            )
+            files = {"data": (filename, fh, "video/mp4")}
+            try:
+                resp = self.session.post(upload_url, files=files, timeout=1200)
+            except requests.exceptions.SSLError:
+                resp = None
+                for verify in (BUNDLED_CA, SYSTEM_CA_BUNDLE):
+                    if not verify:
+                        continue
+                    log.warning(
+                        "TLS check failed with default bundle, retrying upload with CA store %s", verify
+                    )
+                    try:
+                        resp = self.session.post(upload_url, files=files, timeout=1200, verify=verify)
+                        break
+                    except requests.exceptions.SSLError:
+                        continue
+            if resp is None:
+                raise requests.exceptions.SSLError("TLS verification failed for upload")
         if resp.status_code >= 400:
             raise MaxApiError("upload.post.failed", resp.text[:300], resp.status_code)
         return token
