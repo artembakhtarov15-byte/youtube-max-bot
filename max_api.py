@@ -1,5 +1,6 @@
 """HTTP client for the documented MAX Bot API endpoints used by this bot."""
 import logging
+import os
 import threading
 import time
 from typing import Any
@@ -158,3 +159,39 @@ class MaxApi:
         if types:
             params["types"] = ",".join(types)
         return self._request("GET", "/updates", params=params)
+
+    # --- Загрузка медиа ---
+    def upload_video(self, file_path: str) -> str:
+        """Загружает видео, возвращает токен для вложения в сообщение."""
+        meta = self._request("POST", "/uploads", params={"type": "video"})
+        upload_url, token = meta.get("url"), meta.get("token")
+        if not upload_url or not token:
+            raise MaxApiError("uploads.failed", f"Нет url/token в ответе: {meta}", 0)
+        filename = os.path.basename(file_path)
+        with open(file_path, "rb") as fh:
+            resp = self.session.post(
+                upload_url, files={"data": (filename, fh, "video/mp4")}, timeout=1200
+            )
+        if resp.status_code >= 400:
+            raise MaxApiError("upload.post.failed", resp.text[:300], resp.status_code)
+        return token
+
+    def send_video_with_retry(self, chat_id: Any, token: str, caption: str = "", retries: int = 4):
+        """Отправка видео с обработкой attachment.not.ready (сервер обрабатывает файл)."""
+        delay = 2.0
+        last_err: MaxApiError | None = None
+        for attempt in range(max(1, retries)):
+            try:
+                return self.send_message(
+                    chat_id,
+                    text=caption or None,
+                    attachments=[{"type": "video", "payload": {"token": token}}],
+                )
+            except MaxApiError as e:
+                if e.code != "attachment.not.ready":
+                    raise
+                last_err = e
+                log.warning("Вложение ещё не готово, попытка %s, ждём %.0fs", attempt + 1, delay)
+                time.sleep(delay)
+                delay = min(delay * 2, 30)
+        raise last_err or MaxApiError("attachment.not.ready", "Файл не обработан", 0)

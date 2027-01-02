@@ -7,3 +7,4 @@ google-auth-oauthlib
 google-genai>=1.0,<2
 cryptography>=44
 python-dotenv
+yt-dlp

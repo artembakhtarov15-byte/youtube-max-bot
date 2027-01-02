@@ -70,6 +70,10 @@ class Settings:
         self.RATE_LIMIT_PER_MINUTE = _int(env, "RATE_LIMIT_PER_MINUTE", 20, 1, 300)
         self.WORKERS = _int(env, "WORKERS", 4, 1, 32)
         self.MAX_PENDING_TASKS = _int(env, "MAX_PENDING_TASKS", 32, 1, 512)
+        self.MAX_VIDEO_MB = _int(env, "MAX_VIDEO_MB", 240, 10, 250)
+        self.CACHE_TTL_MINUTES = _int(env, "CACHE_TTL_MINUTES", 45, 5, 1440)
+        self.CACHE_DIR = env.get("CACHE_DIR", "data/cache")
+        self.UPLOAD_READY_RETRIES = _int(env, "UPLOAD_READY_RETRIES", 4, 1, 20)
 
         if self.ALLOWED_USER_IDS.strip():
             try:

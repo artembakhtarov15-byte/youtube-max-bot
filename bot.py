@@ -6,8 +6,8 @@ import hmac
 import html
 import json
 import logging
+import os
 import re
-import secrets
 import sqlite3
 import threading
 import time
@@ -15,16 +15,24 @@ from collections import defaultdict, deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
+import yt_dlp
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from ai_router import Route, route_message
 from config import settings
+from device_oauth import (
+    DeviceOAuthError,
+    channel_title,
+    exchange_device_token,
+    start_device_flow,
+)
 from gemini_service import GeminiService, redact_secrets
 from max_api import MaxApi, MaxApiError
-from oauth import OAuthError, authorization_url, exchange_code
+from oauth import OAuthError, exchange_code
 from storage import Storage, StorageError
 from youtube_service import VIDEO_ID_RE, YouTubeError, YouTubeService, human_count
 
@@ -54,6 +62,9 @@ storage = Storage(
 )
 api = MaxApi(settings.MAX_BOT_TOKEN, settings.MAX_API_BASE)
 yt = YouTubeService(settings.YOUTUBE_API_KEY)
+CACHE_DIR = Path(settings.CACHE_DIR)
+CACHE_DIR.mkdir(parents=True, exist_ok=True)
+CACHE_TTL = settings.CACHE_TTL_MINUTES * 60
 try:
     gemini: GeminiService | None = (
         GeminiService(
@@ -70,6 +81,8 @@ except (ImportError, ValueError) as exc:
     gemini = None
 
 executor = ThreadPoolExecutor(max_workers=settings.WORKERS, thread_name_prefix="bot-worker")
+pending: dict[str, dict[str, Any]] = {}
+pending_lock = threading.Lock()
 task_slots = threading.BoundedSemaphore(settings.MAX_PENDING_TASKS)
 polling_stop = threading.Event()
 polling_thread: threading.Thread | None = None
@@ -382,27 +395,46 @@ def cmd_recommendations(chat_id: str, query: str = "", user_id: str | None = Non
 
 
 def cmd_connect(chat_id: str, args: str = "", user_id: str | None = None) -> None:
+    """Device flow: бот выдаёт короткий код, пользователь вводит его на google.com/device.
+
+    Секрет клиента Google не требуется: используется публичный клиент YouTube TV.
+    """
     user_id = user_id or chat_id
-    if not settings.GOOGLE_OAUTH_CLIENT_ID or not settings.GOOGLE_OAUTH_CLIENT_SECRET:
-        api.send_text(chat_id, "Подключение YouTube не настроено владельцем бота.")
-        return
-    if not settings.OAUTH_REDIRECT_URI or not settings.PUBLIC_BASE_URL:
-        api.send_text(chat_id, "Для подключения настройте PUBLIC_BASE_URL и OAUTH_REDIRECT_URI.")
-        return
-    state = secrets.token_urlsafe(32)
     try:
-        storage.save_state(state, f"{chat_id}|{user_id}")
-        url = authorization_url(state)
-    except OAuthError as exc:
-        api.send_text(chat_id, str(exc))
+        flow = start_device_flow()
+    except DeviceOAuthError as exc:
+        api.send_text(chat_id, f"Не удалось начать авторизацию: {exc}")
         return
+    code = flow["user_code"]
+    url = flow["verification_url"]
     api.send_link_keyboard(
         chat_id,
-        "🔐 Подключение YouTube\n\n"
-        "Google запросит разрешение только на чтение YouTube-данных. "
-        "После подтверждения вернись в этот чат.",
-        [{"type": "link", "text": "Подключить аккаунт Google", "url": url}],
+        f"Подключить YouTube\n\n"
+        f"1. Открой страницу входа (кнопка ниже или {url}).\n"
+        f"2. Введи код: {code}\n\n"
+        "После подтверждения я напишу тебе здесь.",
+        [{"type": "link", "text": "Открыть google.com/device", "url": f"{url}?user_code={code}"}],
     )
+    api.send_text(chat_id, f"Код (если не вставился автоматически): {code}. Действует 30 минут.")
+    executor.submit(_connect_job, chat_id, flow, user_id)
+
+
+def _connect_job(chat_id: str, flow: dict[str, Any], user_id: str) -> None:
+    try:
+        token = exchange_device_token(flow["device_code"], flow["interval"], flow["expires_in"])
+    except DeviceOAuthError as exc:
+        api.send_text(chat_id, f"Авторизация не завершена: {exc}")
+        return
+    refresh_token = token.get("refresh_token") or (storage.get_user(user_id) or {}).get("refresh_token") or ""
+    if not refresh_token:
+        api.send_text(chat_id, "Google не вернул refresh-токен — попробуй /connect ещё раз.")
+        return
+    try:
+        title = channel_title(token["access_token"])
+    except Exception:  # noqa: BLE001
+        title = "YouTube"
+    storage.save_user(user_id, refresh_token, "", title)
+    api.send_text(chat_id, f"✅ YouTube подключён: {title}. Доступны /subscriptions и /playlists.")
 
 
 def cmd_disconnect(chat_id: str, args: str = "", user_id: str | None = None) -> None:
@@ -673,6 +705,99 @@ COMMANDS: dict[str, Callable[..., None]] = {
 }
 
 
+def cleanup_cache() -> None:
+    now = time.time()
+    for f in CACHE_DIR.iterdir():
+        if f.is_file() and now - f.stat().st_mtime > CACHE_TTL:
+            f.unlink(missing_ok=True)
+
+
+def ydl_options(video_path: str) -> dict[str, Any]:
+    h = settings.DOWNLOAD_HEIGHT
+    opts = {
+        "format": (
+            f"bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/"
+            f"best[height<={h}][ext=mp4]/best[height<={h}]/best"
+        ),
+        "outtmpl": video_path,
+        "merge_output_format": "mp4",
+        "max_filesize": int(settings.MAX_VIDEO_MB * 1024 * 1024),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "retries": 3,
+        "socket_timeout": 30,
+        "concurrent_fragment_downloads": 4,
+        "restrictfilenames": True,
+    }
+    # Только для окружений с перехватом HTTPS (например, песочница ассистента):
+    # отключаем проверку сертификата — на реальном хостинге это не нужно.
+    if os.getenv("YTDLP_NO_CERT") == "1":
+        opts["nocheckcertificate"] = True
+    return opts
+
+
+def send_video(chat_id: str, video_id: str):
+    target = CACHE_DIR / f"{video_id}.%(ext)s"
+    cached = list(CACHE_DIR.glob(f"{video_id}.*"))
+    if not (cached and time.time() - cached[0].stat().st_mtime <= CACHE_TTL):
+        api.send_text(chat_id, "⬇️ Скачиваю видео (это может занять минуту-две)…")
+        try:
+            info = yt_dlp.YoutubeDL(ydl_options(str(target))).extract_info(
+                f"https://www.youtube.com/watch?v={video_id}", download=True
+            )
+            path = Path(info.get("requested_downloads", [{}])[0].get("filepath", ""))
+        except Exception as e:
+            log.exception("yt-dlp ошибка")
+            api.send_text(
+                chat_id,
+                f"⚠️ Не удалось скачать видео ({type(e).__name__}). "
+                "Некоторые ролики защищены ограничением возраста/DRM. "
+                f"Вот ссылка: https://www.youtube.com/watch?v={video_id}",
+            )
+            return
+    else:
+        path = cached[0]
+
+    size_mb = path.stat().st_size / (1024 * 1024)
+    if size_mb > settings.MAX_VIDEO_MB:
+        path.unlink(missing_ok=True)
+        api.send_text(
+            chat_id,
+            f"⚠️ Видео весит {size_mb:.0f} МБ — лимит MAX 250 МБ. "
+            f"Скачай по ссылке: https://www.youtube.com/watch?v={video_id}",
+        )
+        return
+
+    try:
+        token = api.upload_video(str(path))
+        api.send_video_with_retry(
+            chat_id, token, "▶️ Видео готово (кэш 45 минут, повторно отправится мгновенно).",
+            retries=settings.UPLOAD_READY_RETRIES,
+        )
+    except MaxApiError as e:
+        log.exception("Ошибка отправки видео")
+        api.send_text(chat_id, f"⚠️ MAX не принял файл: {e.message}")
+    cleanup_cache()
+
+
+def handle_watch(chat_id: str, video_id: str):
+    with pending_lock:
+        if video_id in pending:
+            api.send_text(chat_id, "Уже качаю этот ролик, чуть подожди ⏳")
+            return
+        pending[video_id] = {"chat_id": chat_id, "ts": time.time()}
+    executor.submit(_watch_job, chat_id, video_id)
+
+
+def _watch_job(chat_id: str, video_id: str):
+    try:
+        send_video(chat_id, video_id)
+    finally:
+        with pending_lock:
+            pending.pop(video_id, None)
+
+
 def _callback_user(callback: dict[str, Any], message: dict[str, Any]) -> Any:
     user = callback.get("user") or message.get("sender") or {}
     return user.get("user_id") or user.get("id")
@@ -691,7 +816,7 @@ def _handle_callback(update: dict[str, Any]) -> None:
     payload = str(callback.get("payload") or "")
     if payload.startswith("watch:"):
         video_id = payload.split(":", 1)[1]
-        _video_details(chat_id, user_id, video_id)
+        handle_watch(chat_id, video_id)
         return
     if payload.startswith("video:"):
         _video_details(chat_id, user_id, payload.split(":", 1)[1])
