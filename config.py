@@ -1,93 +1,97 @@
-"""Конфигурация бота: все настройки читаются из переменных окружения (.env)."""
+"""Application settings sourced exclusively from environment variables."""
+
 import os
+import re
+from collections.abc import Mapping
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
-
 load_dotenv(BASE_DIR / ".env")
 
 
-def _int(name: str, default: int) -> int:
+def _int(env: Mapping[str, str], name: str, default: int, minimum: int, maximum: int) -> int:
     try:
-        return int(os.getenv(name, str(default)))
-    except ValueError:
-        return default
-
-
-def _float(name: str, default: float) -> float:
-    try:
-        return float(os.getenv(name, str(default)))
-    except ValueError:
-        return default
+        value = int(env.get(name, str(default)))
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be an integer") from None
+    if not minimum <= value <= maximum:
+        raise ValueError(f"{name} must be between {minimum} and {maximum}")
+    return value
 
 
 class Settings:
-    # --- MAX Bot API ---
-    MAX_BOT_TOKEN: str = os.getenv("MAX_BOT_TOKEN", "")
-    MAX_API_BASE: str = os.getenv("MAX_API_BASE", "https://platform-api2.max.ru")
-    WEBHOOK_SECRET: str = os.getenv("WEBHOOK_SECRET", "")
-    PUBLIC_BASE_URL: str = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
-    WEBHOOK_PATH: str = "/webhook"
+    def __init__(self, environ: Mapping[str, str] | None = None):
+        env = os.environ if environ is None else environ
+        self.MAX_BOT_TOKEN = env.get("MAX_BOT_TOKEN", "")
+        self.MAX_API_BASE = env.get("MAX_API_BASE", "https://platform-api2.max.ru").rstrip("/")
+        if urlsplit(self.MAX_API_BASE).scheme != "https" or not urlsplit(self.MAX_API_BASE).hostname:
+            raise ValueError("MAX_API_BASE must be an HTTPS URL")
+        self.WEBHOOK_SECRET = env.get("WEBHOOK_SECRET", "")
+        if self.WEBHOOK_SECRET and not re.fullmatch(r"[A-Za-z0-9_-]{5,256}", self.WEBHOOK_SECRET):
+            raise ValueError("WEBHOOK_SECRET must be 5–256 letters, digits, underscores, or hyphens")
+        self.PUBLIC_BASE_URL = env.get("PUBLIC_BASE_URL", "").rstrip("/")
+        if self.PUBLIC_BASE_URL:
+            public_url = urlsplit(self.PUBLIC_BASE_URL)
+            if public_url.scheme != "https" or not public_url.hostname:
+                raise ValueError("PUBLIC_BASE_URL must be an HTTPS URL")
+        self.WEBHOOK_PATH = "/webhook"
+        self.MODE = env.get("MODE", "webhook" if self.PUBLIC_BASE_URL else "polling").lower()
+        if self.MODE not in {"webhook", "polling"}:
+            raise ValueError("MODE must be 'webhook' or 'polling'")
 
-    # --- Режим получения событий: webhook (production) | polling (dev) ---
-    MODE: str = os.getenv("MODE", "webhook" if os.getenv("PUBLIC_BASE_URL") else "polling")
+        self.YOUTUBE_API_KEY = env.get("YOUTUBE_API_KEY", "")
+        self.GOOGLE_OAUTH_CLIENT_ID = env.get("GOOGLE_OAUTH_CLIENT_ID", "")
+        self.GOOGLE_OAUTH_CLIENT_SECRET = env.get("GOOGLE_OAUTH_CLIENT_SECRET", "")
+        self.OAUTH_REDIRECT_URI = env.get("OAUTH_REDIRECT_URI", "")
+        if self.OAUTH_REDIRECT_URI:
+            redirect_url = urlsplit(self.OAUTH_REDIRECT_URI)
+            local_http = redirect_url.hostname in {"localhost", "127.0.0.1"} and redirect_url.scheme == "http"
+            if not redirect_url.hostname or (redirect_url.scheme != "https" and not local_http):
+                raise ValueError("OAUTH_REDIRECT_URI must use HTTPS (HTTP is allowed for localhost only)")
+        self.OAUTH_SCOPE = "https://www.googleapis.com/auth/youtube.readonly"
+        self.GEMINI_API_KEY = env.get("GEMINI_API_KEY", "")
+        self.GEMINI_MODEL = env.get("GEMINI_MODEL", "gemini-flash-latest").strip() or "gemini-flash-latest"
+        self.GEMINI_TIMEOUT_SECONDS = _int(env, "GEMINI_TIMEOUT_SECONDS", 20, 1, 120)
+        self.GEMINI_RETRIES = _int(env, "GEMINI_RETRIES", 2, 0, 4)
 
-    # --- Google / YouTube ---
-    YOUTUBE_API_KEY: str = os.getenv("YOUTUBE_API_KEY", "")
-    GOOGLE_OAUTH_CLIENT_ID: str = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "")
-    GOOGLE_OAUTH_CLIENT_SECRET: str = os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", "")
-    # Обязательно зарегистрировать в Google Cloud Console (Credentials -> Authorized redirect URIs)
-    OAUTH_REDIRECT_URI: str = os.getenv("OAUTH_REDIRECT_URI", "")
-    OAUTH_SCOPE: str = "https://www.googleapis.com/auth/youtube.readonly"
+        self.ALLOWED_USER_IDS = env.get("ALLOWED_USER_IDS", "")
+        self.ALLOW_ALL_USERS = env.get("ALLOW_ALL_USERS", "false").strip().lower() in {
+            "1", "true", "yes", "on"
+        }
+        self.SEARCH_RESULTS = _int(env, "SEARCH_RESULTS", 5, 1, 10)
+        self.DB_PATH = env.get("DB_PATH") or "data/bot.db"
+        self.TOKEN_ENCRYPTION_KEY = env.get("TOKEN_ENCRYPTION_KEY", "")
+        self.CONTEXT_HISTORY_LIMIT = _int(env, "CONTEXT_HISTORY_LIMIT", 12, 2, 40)
+        self.MESSAGE_MAX_LENGTH = _int(env, "MESSAGE_MAX_LENGTH", 4000, 100, 4000)
+        self.WEBHOOK_MAX_BYTES = _int(env, "WEBHOOK_MAX_BYTES", 65536, 1024, 1048576)
+        self.RATE_LIMIT_PER_MINUTE = _int(env, "RATE_LIMIT_PER_MINUTE", 20, 1, 300)
+        self.WORKERS = _int(env, "WORKERS", 4, 1, 32)
+        self.MAX_PENDING_TASKS = _int(env, "MAX_PENDING_TASKS", 32, 1, 512)
 
-    # --- Поведение ---
-    # Через запятую MAX user_id, которым разрешён бот. Пусто = доступ всем.
-    ALLOWED_USER_IDS: str = os.getenv("ALLOWED_USER_IDS", "")
-    SEARCH_RESULTS: int = _int("SEARCH_RESULTS", 5)          # 5..10
-    DOWNLOAD_HEIGHT: int = _int("DOWNLOAD_HEIGHT", 720)       # 360 | 480 | 720
-    MAX_VIDEO_MB: float = _float("MAX_VIDEO_MB", 240.0)       # лимит MAX — 250 МБ, берём с запасом
-    CACHE_TTL_MINUTES: int = _int("CACHE_TTL_MINUTES", 45)    # как в Youmax
-    DB_PATH: str = os.getenv("DB_PATH", "data/bot.db")
-    CACHE_DIR: str = os.getenv("CACHE_DIR", "cache")
-    WORKERS: int = _int("WORKERS", 2)
-    UPLOAD_READY_RETRIES: int = _int("UPLOAD_READY_RETRIES", 4)
+        if self.ALLOWED_USER_IDS.strip():
+            try:
+                self._allowed_users = {
+                    int(value.strip())
+                    for value in self.ALLOWED_USER_IDS.split(",")
+                    if value.strip()
+                }
+                if any(user_id <= 0 for user_id in self._allowed_users):
+                    raise ValueError
+            except ValueError:
+                raise ValueError("ALLOWED_USER_IDS must contain positive comma-separated integer IDs") from None
+        else:
+            self._allowed_users = set()
 
     @property
     def allowed_users(self) -> set[int]:
-        if not self.ALLOWED_USER_IDS:
-            return set()
-        return {int(x) for x in self.ALLOWED_USER_IDS.replace(" ", "").split(",") if x.strip()}
+        return set(self._allowed_users)
 
     @property
     def webhook_url(self) -> str:
-        if settings.PUBLIC_BASE_URL:
-            return f"{self.PUBLIC_BASE_URL}{self.WEBHOOK_PATH}"
-        return ""
+        return f"{self.PUBLIC_BASE_URL}{self.WEBHOOK_PATH}" if self.PUBLIC_BASE_URL else ""
 
 
 settings = Settings()
-
-BASE_DIR = Path(__file__).resolve().parent
-
-
-def _load_token_from_file(path: str):
-    """Альтернативный источник токена: JSON-файл с ключом access_token.
-
-    Полезно, когда токен уже лежит в существующем конфиге и его не хочется
-    копировать в .env. На хостинге достаточно MAX_BOT_TOKEN.
-    """
-    if settings.MAX_BOT_TOKEN:
-        return
-    try:
-        import json
-
-        with open(path, encoding="utf-8") as fh:
-            settings.MAX_BOT_TOKEN = json.load(fh).get("access_token", "")
-    except OSError:
-        pass
-
-
-# по умолчанию смотрим в соседний каталог configs/ (как в рабочем окружении)
-_load_token_from_file(str(BASE_DIR.parent / "configs" / os.getenv("MAX_TOKEN_FILE", "max-new-channel.json")))
